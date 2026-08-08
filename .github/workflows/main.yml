@@ -27,36 +27,27 @@ jobs:
           set -euo pipefail
           mkdir -p output
           
-          # Download with verbose error output
-          if ! curl \
+          # Download WITHOUT --continue-at (conflicts with --remote-header-name)
+          curl \
             --fail \
             --location \
             --retry 5 \
             --retry-delay 2 \
             --retry-all-errors \
             --remote-header-name \
-            -o "output/downloaded_file" \
-            "$FILE_URL"; then
-            echo "ERROR: Failed to download file from $FILE_URL"
+            --output-dir output \
+            --remote-name \
+            "$FILE_URL"
+          
+          # Find the downloaded file
+          FILE="$(find output -maxdepth 1 -type f -printf '%f\n' | head -n 1)"
+          
+          if [[ -z "$FILE" || ! -f "output/$FILE" ]]; then
+            echo "Failed to determine downloaded filename."
             exit 1
           fi
           
-          # Detect the actual filename
-          FILE=$(ls -1 output/ 2>/dev/null | head -n 1)
-          
-          if [[ -z "$FILE" ]]; then
-            echo "ERROR: No file found in output directory"
-            ls -la output/
-            exit 1
-          fi
-          
-          if [[ ! -f "output/$FILE" ]]; then
-            echo "ERROR: File output/$FILE does not exist"
-            exit 1
-          fi
-          
-          FILE_SIZE=$(stat -c%s "output/$FILE" 2>/dev/null || stat -f%z "output/$FILE" 2>/dev/null || echo "unknown")
-          echo "âœ“ Downloaded: $FILE (Size: $FILE_SIZE bytes)"
+          echo "Downloaded: $FILE"
           echo "INPUT_FILE=$FILE" >> "$GITHUB_ENV"
 
       - name: Verify downloaded file
@@ -73,7 +64,8 @@ jobs:
             exit 1
           fi
           
-          echo "âœ“ File verified: output/$INPUT_FILE"
+          FILE_SIZE=$(stat -c%s "output/$INPUT_FILE")
+          echo "âœ“ File verified: output/$INPUT_FILE (Size: $FILE_SIZE bytes)"
 
       - name: Compress with Zstandard
         shell: bash
@@ -87,10 +79,7 @@ jobs:
           fi
           
           echo "Compressing: $INPUT_PATH"
-          if ! zstd -19 --rm "$INPUT_PATH"; then
-            echo "ERROR: Compression failed"
-            exit 1
-          fi
+          zstd -19 --rm "$INPUT_PATH"
           
           ZST_FILE="${INPUT_FILE}.zst"
           
@@ -100,7 +89,7 @@ jobs:
             exit 1
           fi
           
-          ZST_SIZE=$(stat -c%s "output/$ZST_FILE" 2>/dev/null || stat -f%z "output/$ZST_FILE" 2>/dev/null)
+          ZST_SIZE=$(stat -c%s "output/$ZST_FILE")
           echo "âœ“ Compressed: $ZST_FILE (Size: $ZST_SIZE bytes)"
           echo "ZST_FILE=$ZST_FILE" >> "$GITHUB_ENV"
 
@@ -123,23 +112,20 @@ jobs:
           fi
           
           echo "Creating torrent for: $ZST_PATH"
-          if ! mktorrent \
+          mktorrent \
             -a "udp://tracker.opentrackr.org:1337/announce" \
             -a "udp://open.stealth.si:80/announce" \
             -a "udp://tracker.openbittorrent.com:6969/announce" \
             -a "udp://exodus.desync.com:6969/announce" \
             -o "$TORRENT_FILE" \
-            "$ZST_PATH"; then
-            echo "ERROR: Torrent creation failed"
-            exit 1
-          fi
+            "$ZST_PATH"
           
           if [[ ! -s "$TORRENT_FILE" ]]; then
             echo "ERROR: Torrent file is empty: $TORRENT_FILE"
             exit 1
           fi
           
-          TORRENT_SIZE=$(stat -c%s "$TORRENT_FILE" 2>/dev/null || stat -f%z "$TORRENT_FILE" 2>/dev/null)
+          TORRENT_SIZE=$(stat -c%s "$TORRENT_FILE")
           echo "âœ“ Created: $TORRENT_FILE (Size: $TORRENT_SIZE bytes)"
 
       - name: Upload compressed file
@@ -166,3 +152,4 @@ jobs:
           echo "âœ“ Workflow completed successfully"
           echo "Files in output:"
           ls -lh output/
+      
