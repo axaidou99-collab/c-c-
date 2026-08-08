@@ -1,0 +1,108 @@
+name: Download, Compress, and Torrent
+
+on:
+  workflow_dispatch:
+    inputs:
+      FILE_URL:
+        description: "Remote file URL"
+        required: true
+        type: string
+
+jobs:
+  process-file:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Update package manager
+        run: sudo apt-get update
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get install -y zstd mktorrent curl
+
+      - name: Download remote file
+        env:
+          FILE_URL: ${{ inputs.FILE_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p output
+
+          curl \
+            --fail \
+            --location \
+            --retry 5 \
+            --retry-delay 2 \
+            --retry-all-errors \
+            --continue-at - \
+            --remote-header-name \
+            --output-dir output \
+            --remote-name \
+            "$FILE_URL"
+
+          FILE="$(find output -maxdepth 1 -type f -printf '%f\n' | head -n 1)"
+
+          if [[ -z "$FILE" || ! -f "output/$FILE" ]]; then
+            echo "Failed to determine downloaded filename."
+            exit 1
+          fi
+
+          echo "Downloaded: $FILE"
+          echo "INPUT_FILE=$FILE" >> "$GITHUB_ENV"
+
+      - name: Compress with Zstandard
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          INPUT_PATH="output/$INPUT_FILE"
+          zstd -19 --rm "$INPUT_PATH"
+
+          ZST_FILE="${INPUT_FILE}.zst"
+
+          if [[ ! -f "output/$ZST_FILE" ]]; then
+            echo "Compression failed: $ZST_FILE was not created."
+            exit 1
+          fi
+
+          echo "ZST_FILE=$ZST_FILE" >> "$GITHUB_ENV"
+
+      - name: Create torrent
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mktorrent \
+            -a "udp://tracker.opentrackr.org:1337/announce" \
+            -a "udp://open.stealth.si:80/announce" \
+            -a "udp://tracker.openbittorrent.com:6969/announce" \
+            -a "udp://exodus.desync.com:6969/announce" \
+            -o "output/${ZST_FILE%.zst}.torrent" \
+            "output/$ZST_FILE"
+
+          TORRENT_FILE="output/${ZST_FILE%.zst}.torrent"
+
+          if [[ ! -s "$TORRENT_FILE" ]]; then
+            echo "Torrent creation failed."
+            exit 1
+          fi
+
+          echo "Created: $TORRENT_FILE"
+
+      - name: Upload compressed file
+        uses: actions/upload-artifact@v4
+        with:
+          name: compressed-file
+          path: output/*.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload torrent file
+        uses: actions/upload-artifact@v4
+        with:
+          name: torrent-file
+          path: output/*.torrent
+          if-no-files-found: error
+          retention-days: 7
