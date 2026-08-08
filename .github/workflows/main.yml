@@ -11,7 +11,6 @@ on:
 jobs:
   process-file:
     runs-on: ubuntu-latest
-
     steps:
       - name: Update package manager
         run: sudo apt-get update
@@ -26,10 +25,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           mkdir -p output
-
-          curl \
+          
+          # Download with verbose error output
+          if ! curl \
             --fail \
             --location \
             --retry 5 \
@@ -37,58 +36,112 @@ jobs:
             --retry-all-errors \
             --continue-at - \
             --remote-header-name \
-            --output-dir output \
-            --remote-name \
-            "$FILE_URL"
-
-          FILE="$(find output -maxdepth 1 -type f -printf '%f\n' | head -n 1)"
-
-          if [[ -z "$FILE" || ! -f "output/$FILE" ]]; then
-            echo "Failed to determine downloaded filename."
+            -o "output/downloaded_file" \
+            "$FILE_URL"; then
+            echo "ERROR: Failed to download file from $FILE_URL"
             exit 1
           fi
-
-          echo "Downloaded: $FILE"
+          
+          # Detect the actual filename
+          FILE=$(ls -1 output/ 2>/dev/null | head -n 1)
+          
+          if [[ -z "$FILE" ]]; then
+            echo "ERROR: No file found in output directory"
+            ls -la output/
+            exit 1
+          fi
+          
+          if [[ ! -f "output/$FILE" ]]; then
+            echo "ERROR: File output/$FILE does not exist"
+            exit 1
+          fi
+          
+          FILE_SIZE=$(stat -f%z "output/$FILE" 2>/dev/null || stat -c%s "output/$FILE" 2>/dev/null || echo "unknown")
+          echo "âœ“ Downloaded: $FILE (Size: $FILE_SIZE bytes)"
           echo "INPUT_FILE=$FILE" >> "$GITHUB_ENV"
+
+      - name: Verify downloaded file
+        shell: bash
+        run: |
+          if [[ -z "$INPUT_FILE" ]]; then
+            echo "ERROR: INPUT_FILE not set"
+            exit 1
+          fi
+          
+          if [[ ! -f "output/$INPUT_FILE" ]]; then
+            echo "ERROR: File not found: output/$INPUT_FILE"
+            ls -la output/
+            exit 1
+          fi
+          
+          echo "âœ“ File verified: output/$INPUT_FILE"
 
       - name: Compress with Zstandard
         shell: bash
         run: |
           set -euo pipefail
-
           INPUT_PATH="output/$INPUT_FILE"
-          zstd -19 --rm "$INPUT_PATH"
-
-          ZST_FILE="${INPUT_FILE}.zst"
-
-          if [[ ! -f "output/$ZST_FILE" ]]; then
-            echo "Compression failed: $ZST_FILE was not created."
+          
+          if [[ ! -f "$INPUT_PATH" ]]; then
+            echo "ERROR: Input file not found: $INPUT_PATH"
             exit 1
           fi
-
+          
+          echo "Compressing: $INPUT_PATH"
+          if ! zstd -19 --rm "$INPUT_PATH"; then
+            echo "ERROR: Compression failed"
+            exit 1
+          fi
+          
+          ZST_FILE="${INPUT_FILE}.zst"
+          
+          if [[ ! -f "output/$ZST_FILE" ]]; then
+            echo "ERROR: Compressed file not created: output/$ZST_FILE"
+            ls -la output/
+            exit 1
+          fi
+          
+          ZST_SIZE=$(stat -c%s "output/$ZST_FILE" 2>/dev/null || stat -f%z "output/$ZST_FILE" 2>/dev/null)
+          echo "âœ“ Compressed: $ZST_FILE (Size: $ZST_SIZE bytes)"
           echo "ZST_FILE=$ZST_FILE" >> "$GITHUB_ENV"
 
       - name: Create torrent
         shell: bash
         run: |
           set -euo pipefail
-
-          mktorrent \
+          
+          if [[ -z "$ZST_FILE" ]]; then
+            echo "ERROR: ZST_FILE not set"
+            exit 1
+          fi
+          
+          ZST_PATH="output/$ZST_FILE"
+          TORRENT_FILE="output/${ZST_FILE%.zst}.torrent"
+          
+          if [[ ! -f "$ZST_PATH" ]]; then
+            echo "ERROR: Compressed file not found: $ZST_PATH"
+            exit 1
+          fi
+          
+          echo "Creating torrent for: $ZST_PATH"
+          if ! mktorrent \
             -a "udp://tracker.opentrackr.org:1337/announce" \
             -a "udp://open.stealth.si:80/announce" \
             -a "udp://tracker.openbittorrent.com:6969/announce" \
             -a "udp://exodus.desync.com:6969/announce" \
-            -o "output/${ZST_FILE%.zst}.torrent" \
-            "output/$ZST_FILE"
-
-          TORRENT_FILE="output/${ZST_FILE%.zst}.torrent"
-
-          if [[ ! -s "$TORRENT_FILE" ]]; then
-            echo "Torrent creation failed."
+            -o "$TORRENT_FILE" \
+            "$ZST_PATH"; then
+            echo "ERROR: Torrent creation failed"
             exit 1
           fi
-
-          echo "Created: $TORRENT_FILE"
+          
+          if [[ ! -s "$TORRENT_FILE" ]]; then
+            echo "ERROR: Torrent file is empty: $TORRENT_FILE"
+            exit 1
+          fi
+          
+          TORRENT_SIZE=$(stat -c%s "$TORRENT_FILE" 2>/dev/null || stat -f%z "$TORRENT_FILE" 2>/dev/null)
+          echo "âœ“ Created: $TORRENT_FILE (Size: $TORRENT_SIZE bytes)"
 
       - name: Upload compressed file
         uses: actions/upload-artifact@v4
@@ -106,3 +159,11 @@ jobs:
           path: output/*.torrent
           if-no-files-found: error
           retention-days: 7
+
+      - name: Summary
+        if: success()
+        shell: bash
+        run: |
+          echo "âœ“ Workflow completed successfully"
+          echo "Files in output:"
+          ls -lh output/
